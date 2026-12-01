@@ -6,9 +6,9 @@
    Siempre intenta primero la red y sin usar el caché del navegador: si hay
    versión nueva, esa se usa. Al publicar cambios grandes, sube el número de
    VERSION. */
-const VERSION = 'formatos-v2';
+const VERSION = 'formatos-v3';
 const BASICOS = ['./', 'index.html', 'compartido/estilos.css', 'compartido/entorno.js',
-                 'logo.png', 'logosl.png', 'manifest.webmanifest'];
+                 'logo.png', 'logosl.png', 'manifest.webmanifest', 'config.js', 'firebase-config.js'];
 
 self.addEventListener('install', e => {
   self.skipWaiting();
@@ -24,6 +24,16 @@ self.addEventListener('activate', e => {
 self.addEventListener('fetch', e => {
   const req = e.request;
   // Solo la propia página: Google (cuentas, Sheets) nunca se guarda
+  // La librería de Firebase (con su número de versión en la dirección) se
+  // guarda la primera vez: así la página abre y guarda aunque no haya internet
+  if (req.method === 'GET' && req.url.startsWith('https://www.gstatic.com/firebasejs/')) {
+    e.respondWith(caches.match(req).then(r => r || fetch(req).then(resp => {
+      const copia = resp.clone();
+      caches.open(VERSION).then(c => c.put(req, copia)).catch(() => {});
+      return resp;
+    })));
+    return;
+  }
   if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
   e.respondWith(
     // no-cache: siempre se le pregunta al servidor si hay versión nueva (si no

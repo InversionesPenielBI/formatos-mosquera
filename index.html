@@ -18,6 +18,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="compartido/estilos.css">
 <script src="config.js" onerror="console.warn('config.js no encontrado: se usa el ID que trae la página')"></script>
+<script src="firebase-config.js"></script>
 <script src="https://accounts.google.com/gsi/client"></script>
 <style>
 /* ════════════════════════════════════════════════════════════════════════
@@ -3734,7 +3735,7 @@ async function conBloqueo(etiqueta, fn, idBoton) {
     console.error(e);
     estado.textContent = antes;
     if (e.message !== '401') registrarFallo(etiqueta, e.plazo ? 'SIN RESPUESTA' : e.temporal ? 'SIN CONEXION' : 'ERROR', (Date.now() - inicio) / 1000, e.message);
-    if (!(e.plazo || e.temporal)) toast('No se pudo guardar en la hoja: ' + e.message, 'error');
+    if (!(e.plazo || e.temporal)) toast('No se pudo guardar: ' + e.message, 'error');
     // Problema de internet: el aviso queda fijo hasta que lo cierren o se
     // vuelva a intentar (el mensaje corto desaparece muy rápido)
     if (e.plazo || e.temporal) fallaGuardado = `<b>No se guardó:</b> ${esc(e.message.replace(/\. Revisa.*$/, ''))}. ` +
@@ -5155,6 +5156,643 @@ document.addEventListener('click', e => {
 });
 </script>
 
+<script>
+// ════════════════════════════════════════════════════════════════════════
+// CONVERSIÓN ENTRE LOS DATOS DE PANTALLA Y FIRESTORE
+// En pantalla todo vive en actual.datos (d): d.f = campos sueltos y
+// d[bloque][fila][columna] = celdas. En Firestore cada sección del formato
+// es un campo propio, con filas con nombre:
+//   campos  → objeto        { tipo_queso: 'DOBLE CREMA', gramaje: 450 }
+//   tabla   → lista de filas [{ fila: 'mesas_separador', aspecto: 'MESAS SEPARADOR', v1: 'X' }]
+//   horas   → lista          ['06:00', '08:00', null, '12:00']
+//   matriz  → lista por columna [{ col: 0, hora: '08:00', temp_area: 4.2, olor: 'C' }]
+//             (+ <k>_generales = { obs1: '...' } para las filas de un solo valor)
+//   muestras→ lista de pesos en orden (null donde no hay)
+// La conversión es exacta en los dos sentidos: deDoc(aDoc(d)) devuelve d.
+// ════════════════════════════════════════════════════════════════════════
+const GENERALES_DOC = ['fecha', 'turno', 'codigo', 'presentacion', 'linea', 'maquina', 'responsable'];
+const CIERRE_DOC = ['observaciones', 'realizado_por', 'cargo_realiza'];
+
+// Lista con huecos (null) a partir de un objeto { indice: valor }
+function aListaIndexada(obj) {
+  const idx = Object.keys(obj || {}).filter(k => /^\d+$/.test(k)).map(Number);
+  if (!idx.length) return [];
+  const out = Array.from({ length: Math.max(...idx) + 1 }, () => null);
+  idx.forEach(i => { out[i] = obj[i]; });
+  return out;
+}
+function deListaIndexada(lista) {
+  const out = {};
+  (lista || []).forEach((v, i) => { if (v !== null && v !== undefined) out[i] = v; });
+  return out;
+}
+
+// d (pantalla) → campos del documento: generales, cierre, secciones y otros
+function aDoc(f, datos) {
+  const d = JSON.parse(JSON.stringify(datos || {}));
+  const fsueltos = { ...(d.f || {}) };
+  const doc = { secciones: {}, otros: {} };
+  GENERALES_DOC.concat(CIERRE_DOC).forEach(k => {
+    if (k in fsueltos) { doc[k] = fsueltos[k]; delete fsueltos[k]; }
+  });
+  f.bloques.forEach(b => {
+    if (b.tipo === 'campos') {
+      const sec = {};
+      b.campos.forEach(c => { if (c.k in fsueltos) { sec[c.k] = fsueltos[c.k]; delete fsueltos[c.k]; } });
+      if (Object.keys(sec).length) doc.secciones[b.k] = sec;
+    } else if (b.tipo === 'tabla') {
+      const src = d[b.k];
+      if (src && Object.keys(src).length) {
+        const orden = (b._filas || []).map(fl => fl.key);
+        const claves = Object.keys(src).sort((a, z) => {
+          const ia = orden.indexOf(a), iz = orden.indexOf(z);
+          return (ia < 0 ? 1e6 : ia) - (iz < 0 ? 1e6 : iz) || a.localeCompare(z);
+        });
+        doc.secciones[b.k] = claves.map(key => {
+          const fl = (b._filas || []).find(x => x.key === key);
+          const fila = { fila: key };
+          if (fl && !fl.num) fila.aspecto = fl._item || fl.l;
+          return Object.assign(fila, src[key]);
+        });
+      }
+      (b.extra || []).forEach(c => { if (c.k in fsueltos) { doc.otros[c.k] = fsueltos[c.k]; delete fsueltos[c.k]; } });
+    } else if (b.tipo === 'horas') {
+      const lista = aListaIndexada(d[b.k]?._);
+      if (lista.length) doc.secciones[b.k] = lista;
+    } else if (b.tipo === 'muestras') {
+      const lista = aListaIndexada(d[b.k]?.m);
+      if (lista.length) doc.secciones[b.k] = lista;
+    } else if (b.tipo === 'matriz') {
+      const src = d[b.k] || {};
+      const enc = src._enc || {};
+      const etiqueta = b.enc === 'hora' ? 'hora' : 'encabezado';
+      const cols = {};
+      const generales = {};
+      Object.keys(enc).forEach(i => { (cols[i] ??= { col: +i })[etiqueta] = enc[i]; });
+      Object.entries(src).forEach(([param, valores]) => {
+        if (param === '_enc' || !valores || typeof valores !== 'object') return;
+        Object.entries(valores).forEach(([i, v]) => {
+          if (i === COL_UNICA) { generales[param] = v; return; }
+          (cols[i] ??= { col: +i })[param] = v;
+        });
+      });
+      const lista = Object.values(cols).sort((a, z) => a.col - z.col);
+      if (lista.length) doc.secciones[b.k] = lista;
+      if (Object.keys(generales).length) doc.secciones[b.k + '_generales'] = generales;
+    }
+  });
+  // Lo que quede suelto (campos que no son de ninguna sección) no se pierde
+  Object.assign(doc.otros, fsueltos);
+  // Bloques que la definición actual ya no tiene: también se guardan en otros
+  const conocidos = new Set(['f', '_v', ...f.bloques.map(b => b.k).filter(Boolean)]);
+  Object.keys(d).forEach(k => { if (!conocidos.has(k)) doc.otros['__' + k] = d[k]; });
+  if (!Object.keys(doc.otros).length) delete doc.otros;
+  return doc;
+}
+
+// Documento → d (pantalla), para abrir el formato y para las descargas
+function deDoc(f, doc) {
+  const d = { f: {} };
+  GENERALES_DOC.concat(CIERRE_DOC).forEach(k => { if (doc[k] !== undefined && doc[k] !== null && doc[k] !== '') d.f[k] = doc[k]; });
+  const s = doc.secciones || {};
+  f.bloques.forEach(b => {
+    const v = s[b.k];
+    if (b.tipo === 'campos') Object.assign(d.f, v || {});
+    else if (b.tipo === 'tabla' && Array.isArray(v)) {
+      d[b.k] = {};
+      v.forEach(fila => {
+        const { fila: key, aspecto, ...celdas } = fila;
+        d[b.k][key] = celdas;
+      });
+    } else if (b.tipo === 'horas' && Array.isArray(v)) d[b.k] = { _: deListaIndexada(v) };
+    else if (b.tipo === 'muestras' && Array.isArray(v)) d[b.k] = { m: deListaIndexada(v) };
+    else if (b.tipo === 'matriz') {
+      const etiqueta = b.enc === 'hora' ? 'hora' : 'encabezado';
+      const m = {};
+      (Array.isArray(v) ? v : []).forEach(colObj => {
+        const { col, [etiqueta]: e, ...params } = colObj;
+        if (e !== undefined) (m._enc ??= {})[col] = e;
+        Object.entries(params).forEach(([p, val]) => { (m[p] ??= {})[col] = val; });
+      });
+      Object.entries(s[b.k + '_generales'] || {}).forEach(([p, val]) => { (m[p] ??= {})[COL_UNICA] = val; });
+      if (Object.keys(m).length) d[b.k] = m;
+    }
+  });
+  Object.entries(doc.otros || {}).forEach(([k, v]) => {
+    if (k.startsWith('__')) d[k.slice(2)] = v; else d.f[k] = v;
+  });
+  return d;
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// BASE DE DATOS FIRESTORE
+// Firestore es ahora donde se guardan los formatos. La hoja de Google Sheets
+// recibe una copia (si se puede) solo para comparar mientras se verifica.
+//   formatos_registros/{id}                 → el formato, con sus secciones en orden
+//   formatos_registros/{id}/historial/{v}   → cómo quedó en cada versión
+// Las reglas publicadas en Firebase exigen versión +1 en cada cambio, quién y
+// cuándo (hora del servidor), y no dejan borrar: eliminar = anular.
+// Sin internet, Firestore guarda el cambio en el equipo y lo envía solo al
+// volver la conexión.
+// ════════════════════════════════════════════════════════════════════════
+const FB_VERSION = '13.4.0';
+const COL_FS = 'formatos_registros';
+const ESPERA_SERVIDOR_MS = 4000;   // pasado esto sin respuesta, queda guardado en el equipo
+let fb = null;                     // { app, auth, db, A (auth), F (firestore) }
+let docsFS = new Map();            // id → documento (datos tal como están en Firestore)
+let escuchaFS = null, primeraCarga = null, avisoPendiente = false;
+
+const hayFirestore = () => !!window.FIREBASE_FORMATOS && !window.DATOS_DEMO;
+
+// Lo que había para la hoja queda para la copia
+const hoja = { escribirRegistro, borrarRegistro, escribirRevision, ubicar };
+
+async function iniciarFirebase() {
+  if (fb) return fb;
+  const base = `https://www.gstatic.com/firebasejs/${FB_VERSION}/`;
+  const [M, A, F] = await Promise.all([
+    import(base + 'firebase-app.js'), import(base + 'firebase-auth.js'), import(base + 'firebase-firestore.js')]);
+  const app = M.initializeApp(window.FIREBASE_FORMATOS);
+  const auth = A.getAuth(app);
+  let db;
+  try {
+    db = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) });
+  } catch (e) {
+    console.warn('Sin almacenamiento en el equipo para Firestore:', e);
+    db = F.getFirestore(app);
+  }
+  fb = { app, auth, db, A, F };
+  return fb;
+}
+
+// Firebase reutiliza el permiso de Google con el que ya se entró a la página
+async function entrarFirebase() {
+  const { auth, A } = await iniciarFirebase();
+  await auth.authStateReady();
+  const correo = String(userInfo?.email || '').toLowerCase();
+  if (auth.currentUser && String(auth.currentUser.email).toLowerCase() === correo) return;
+  if (auth.currentUser) await A.signOut(auth);
+  if (!(await asegurarTokenVigente())) throw new Error('no hay permiso de Google vigente');
+  await A.signInWithCredential(auth, A.GoogleAuthProvider.credential(null, accessToken));
+}
+
+async function salirFirebase() {
+  if (escuchaFS) { escuchaFS(); escuchaFS = null; }
+  primeraCarga = null; docsFS = new Map();
+  if (fb?.auth?.currentUser) { try { await fb.A.signOut(fb.auth); } catch (_) {} }
+}
+
+// ── Fechas: Firestore guarda la hora del servidor; la página muestra texto ──
+function textoHora(ts) {
+  if (!ts) return '';
+  const d = typeof ts.toDate === 'function' ? ts.toDate() : new Date(ts);
+  if (isNaN(d)) return '';
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+// Documento → fila como la que usaba la página (lista, filtros, historial)
+function regDeDoc(id, x) {
+  const o = x.migrado ? (x.origen || {}) : {};
+  return {
+    id_registro: id, formato: x.formato, nombre_formato: x.nombre_formato || '', codigo_formato: x.codigo_formato || '',
+    fecha: x.fecha || '', turno: x.turno || '', codigo: x.codigo || '',
+    responsable: x.realizado_por || x.responsable || '', cargo_responsable: x.cargo_responsable || x.cargo_realiza || '',
+    observaciones: x.observaciones || '',
+    usuario: o.usuario || x.creado_por || '', fecha_registro: o.fecha_registro || textoHora(x.creado_en),
+    fecha_modificacion: x.version > 1 ? textoHora(x.editado_en) : (o.fecha_modificacion || ''),
+    revisado_por: x.revisado_por || '', cargo_revisa: x.cargo_revisa || '',
+    fecha_revision: x.revisado_en ? textoHora(x.revisado_en) : x.revisado_por ? (o.fecha_revision || '') : '',
+    estado: x.estado || '', cerrado_por: x.cerrado_por || '',
+    fecha_cierre: x.cerrado_en ? textoHora(x.cerrado_en) : x.estado === CERRADO ? (o.fecha_cierre || '') : '',
+    version: x.version || 0,
+  };
+}
+
+// Pesos de CPUC: el resumen va aparte para poder consultarlo sin abrir el formato
+function resumenPeso(muestras) {
+  if (!muestras) return null;
+  const num = v => (v === '' || v == null ? null : v);
+  return { n: num(muestras.n_muestras), promedio: num(muestras.promedio), minimo: num(muestras.minimo),
+    maximo: num(muestras.maximo), peso_minimo: num(muestras.peso_minimo), bajo_minimo: num(muestras.bajo_minimo) };
+}
+
+// Fila de la página + datos → campos del documento (sin versión ni sellos)
+function camposDoc(reg, f, d, muestras) {
+  const doc = aDoc(f, d);
+  const out = {
+    formato: f.id, nombre_formato: f.nombre, codigo_formato: f.codigo, version_formato: String(f.version ?? ''),
+    fecha: reg.fecha, turno: reg.turno || '', codigo: reg.codigo || '',
+    presentacion: doc.presentacion ?? '', linea: doc.linea ?? '', maquina: doc.maquina ?? '',
+    responsable: doc.responsable ?? '', cargo_responsable: reg.cargo_responsable || '',
+    observaciones: doc.observaciones ?? '', realizado_por: doc.realizado_por ?? '', cargo_realiza: doc.cargo_realiza ?? '',
+    secciones: doc.secciones,
+    estado: reg.estado === CERRADO ? CERRADO : EN_EDICION,
+    cerrado_por: reg.estado === CERRADO ? (reg.cerrado_por || '') : '',
+  };
+  if (doc.otros) out.otros = doc.otros;
+  const rp = resumenPeso(muestras);
+  if (rp) out.resumen_peso = rp;
+  return out;
+}
+
+// Espera la confirmación del servidor. Sin internet, el cambio ya quedó en el
+// equipo: se avisa y se sigue; cuando llegue, se confirma (o se avisa si falló).
+async function confirmar(lote, alLlegar, alFallar) {
+  const envio = lote.commit();
+  let r;
+  try {
+    r = await Promise.race([envio.then(() => 'ok'), esperar(ESPERA_SERVIDOR_MS).then(() => 'equipo')]);
+  } catch (e) {
+    throw new Error(mensajeFS(e));
+  }
+  if (r === 'equipo') {
+    envio.then(() => { alLlegar?.(); estadoConexion(); toast('Los cambios guardados sin internet ya llegaron a la base de datos.', 'success'); })
+      .catch(e => { alFallar?.(e); toast('Un cambio guardado sin internet fue rechazado por la base de datos: ' + mensajeFS(e) + '. Revisa el formato y vuelve a guardarlo.', 'error'); });
+    avisoPendiente = true;
+    return false;
+  }
+  alLlegar?.();
+  return true;
+}
+
+function mensajeFS(e) {
+  if (e?.code === 'permission-denied') return 'no tienes permiso para este cambio o el registro cambió mientras tanto (pulsa Actualizar)';
+  if (e?.code === 'unavailable') return 'sin conexión con la base de datos';
+  return e?.message || String(e);
+}
+
+// Lee el documento del servidor; si no responde, el que está en el equipo
+async function leerDoc(id) {
+  const { db, F } = await iniciarFirebase();
+  const ref = F.doc(db, COL_FS, id);
+  try {
+    return await conPlazo(F.getDoc(ref), null, 8000);
+  } catch (_) {
+    try { return await F.getDocFromCache(ref); } catch (__) { return null; }
+  }
+}
+
+// Una versión nueva del registro + su copia en el historial, en un solo lote
+function loteVersion(id, campos, versionAnterior, accion) {
+  const { db, F } = fb;
+  const yo = String(userInfo?.email || '').toLowerCase();
+  const v = versionAnterior + 1;
+  const ref = F.doc(db, COL_FS, id);
+  const ahora = F.serverTimestamp();
+  const lote = F.writeBatch(db);
+  const sellos = { version: v, editado_por: yo, editado_en: ahora };
+  if (versionAnterior === 0) lote.set(ref, { ...campos, ...sellos, anulado: false, creado_por: yo, creado_en: ahora });
+  else lote.update(ref, { ...campos, ...sellos });
+  // El historial guarda la foto completa de lo que se escribió en esa versión
+  const foto = {};
+  Object.entries(campos).forEach(([k, val]) => { if (!(val instanceof F.FieldValue)) foto[k] = val; });
+  lote.set(F.doc(db, COL_FS, id, 'historial', String(v)), { quien: yo, cuando: ahora, accion, datos: foto });
+  return lote;
+}
+
+// Copia a la hoja de Google (solo mientras se verifica): nunca detiene nada
+// Solo en el ambiente de pruebas: en el real la hoja queda de solo lectura
+const COPIA_HOJA = /-pruebas$/.test(window.FIREBASE_FORMATOS?.projectId || '');
+function copiarAHoja(tarea, etiqueta) {
+  if (!COPIA_HOJA || !hayHoja() || !tokenVigente()) return;
+  setTimeout(async () => {
+    try { await tarea(); }
+    catch (e) { console.warn('Copia a la hoja:', e); registrarFallo('Copia hoja: ' + etiqueta, 'ERROR', 0, e.message); }
+  }, 0);
+}
+
+// ── Guardar / cerrar ─────────────────────────────────────────────────────
+escribirRegistro = async function (idPrevio, reg, extra, previo, forzar) {
+  if (!hayFirestore()) return hoja.escribirRegistro(idPrevio, reg, extra, previo, forzar);
+  const f = fmtPorId(reg.formato);
+  const d = JSON.parse(reg.datos || '{}'); delete d._v;
+  const campos = camposDoc(reg, f, d, extra.muestras);
+  const actualFS = await leerDoc(reg.id_registro);
+  const existe = !!actualFS?.exists();
+  const x = existe ? actualFS.data() : null;
+  if (idPrevio && !existe) throw new Error('el registro ya no está en la base de datos. Pulsa Actualizar');
+  if (x?.anulado) throw new Error('el registro fue eliminado por un administrador. Pulsa Actualizar');
+  if (x?.revisado_por) throw new Error(`el formato ya fue revisado por ${x.revisado_por} y quedó cerrado. Pulsa Actualizar`);
+  if (x && x.estado === CERRADO && !isAdmin()) throw new Error('el formato ya fue cerrado y quedó pendiente del visto bueno. Pulsa Actualizar');
+  if (x && !forzar && previo && (previo.version || 0) !== x.version) {
+    const e = new Error('conflicto');
+    e.conflicto = textoHora(x.editado_en);
+    throw e;
+  }
+  if (campos.estado === CERRADO) campos.cerrado_en = fb.F.serverTimestamp();
+  else if (x?.cerrado_en) campos.cerrado_en = fb.F.deleteField();
+  if (x && !campos.otros && x.otros) campos.otros = fb.F.deleteField();
+  if (x && !campos.resumen_peso && x.resumen_peso) campos.resumen_peso = fb.F.deleteField();
+  const lote = loteVersion(reg.id_registro, campos, x?.version || 0, campos.estado === CERRADO ? 'cerrar' : existe ? 'editar' : 'crear');
+  const enServidor = await confirmar(lote,
+    () => copiarAHoja(async () => {
+      const u = await hoja.ubicar(reg.id_registro, [HOJA_REG]);
+      await hoja.escribirRegistro(u[HOJA_REG].length ? reg.id_registro : null, reg, extra, null, true);
+    }, 'guardar'),
+    null);
+  if (!enServidor) mantenerBorrador = true;
+};
+
+// El borrador se borra solo cuando el guardado llegó al servidor
+let mantenerBorrador = false;
+const borrarBorradorHoja = borrarBorrador;
+borrarBorrador = function (fmtId, id) {
+  if (!mantenerBorrador) return borrarBorradorHoja(fmtId, id);
+  mantenerBorrador = false;
+  clearTimeout(_tBorrador);
+};
+
+// ── Eliminar = anular (el registro sigue en la base, oculto) ─────────────
+borrarRegistro = async function (id) {
+  if (!hayFirestore()) return hoja.borrarRegistro(id);
+  const s = await leerDoc(id);
+  if (!s?.exists()) throw new Error('el registro ya no está en la base de datos. Pulsa Actualizar');
+  const x = s.data();
+  if (x.anulado) return;
+  const yo = String(userInfo?.email || '').toLowerCase();
+  const lote = loteVersion(id, { anulado: true, anulado_por: yo, anulado_en: fb.F.serverTimestamp() }, x.version, 'anular');
+  await confirmar(lote, () => copiarAHoja(() => hoja.borrarRegistro(id), 'eliminar'));
+};
+
+// ── Visto bueno y reabrir ────────────────────────────────────────────────
+escribirRevision = async function (id, rev) {
+  if (!hayFirestore()) return hoja.escribirRevision(id, rev);
+  const s = await leerDoc(id);
+  if (!s?.exists()) throw new Error('el registro ya no está en la base de datos. Pulsa Actualizar');
+  const x = s.data();
+  const F = fb.F, yo = String(userInfo?.email || '').toLowerCase();
+  const campos = {};
+  let accion;
+  if (rev.revisado_por) {
+    if (x.revisado_por) throw new Error(`el formato ya fue revisado por ${x.revisado_por}. Pulsa Actualizar`);
+    if (x.estado !== CERRADO) throw new Error('el formato fue reabierto mientras tanto. Pulsa Actualizar');
+    Object.assign(campos, { revisado_por: rev.revisado_por, cargo_revisa: rev.cargo_revisa || '',
+      revisado_correo: yo, revisado_en: F.serverTimestamp() });
+    accion = 'visto bueno';
+  } else {
+    Object.assign(campos, { revisado_por: '', cargo_revisa: '', revisado_correo: F.deleteField(), revisado_en: F.deleteField(),
+      estado: EN_EDICION, cerrado_por: '', cerrado_en: F.deleteField() });
+    accion = 'reabrir';
+  }
+  const lote = loteVersion(id, campos, x.version, accion);
+  await confirmar(lote, () => copiarAHoja(() => hoja.escribirRevision(id, rev), accion));
+};
+
+// ── Abrir un formato: los datos ya están en el equipo ────────────────────
+const obtenerDatosHoja = obtenerDatos;
+obtenerDatos = async function (reg) {
+  if (!hayFirestore()) return obtenerDatosHoja(reg);
+  let x = docsFS.get(reg.id_registro);
+  if (!x) { const s = await leerDoc(reg.id_registro); x = s?.exists() ? s.data() : null; }
+  if (!x) throw new Error('el registro ya no existe en la base de datos. Pulsa Actualizar');
+  const f = fmtPorId(x.formato);
+  if (!f) throw new Error('el formato ' + x.formato + ' no existe en esta versión de la página');
+  return { _v: 1, ...deDoc(f, x) };
+};
+
+// ── Carga en vivo ────────────────────────────────────────────────────────
+// La lista se mantiene al día sola: cuando alguien guarda en otro equipo,
+// aparece aquí sin pulsar Actualizar.
+let ultimoFromCache = false, tPintar = null;
+function estadoConexion(meta) {
+  if (meta) ultimoFromCache = meta.fromCache;
+  const st = $('sync-status');
+  if (!st || guardando) return;
+  const hora = new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' });
+  const pend = meta?.hasPendingWrites || avisoPendiente;
+  st.textContent = ultimoFromCache || navigator.onLine === false
+    ? (pend ? 'Sin conexión · cambios guardados en el equipo, se envían al volver internet' : 'Sin conexión · mostrando lo guardado en el equipo')
+    : (pend ? 'Enviando cambios...' : 'En línea · actualizado ' + hora);
+  if (!pend) avisoPendiente = false;
+}
+
+function aplicarFoto(snap) {
+  snap.docChanges().forEach(c => {
+    if (c.type === 'removed') docsFS.delete(c.doc.id);
+    else docsFS.set(c.doc.id, c.doc.data({ serverTimestamps: 'estimate' }));
+  });
+  registros = [...docsFS.entries()].map(([id, x]) => regDeDoc(id, x));
+  registros.forEach(prepararRegistro);
+}
+
+function pintarListas() {
+  renderInicio();
+  prepararFiltros();
+  renderHistorial();
+}
+
+function escuchar() {
+  if (primeraCarga) return primeraCarga;
+  const { db, F } = fb;
+  primeraCarga = new Promise((resolve, reject) => {
+    let primera = true;
+    escuchaFS = F.onSnapshot(F.query(F.collection(db, COL_FS), F.where('anulado', '==', false)),
+      { includeMetadataChanges: true },
+      snap => {
+        aplicarFoto(snap);
+        estadoConexion(snap.metadata);
+        if (primera) { primera = false; resolve(); return; }
+        if (!snap.docChanges().length) return;
+        clearTimeout(tPintar);
+        tPintar = setTimeout(pintarListas, 300);
+      },
+      e => {
+        console.error(e);
+        if (primera) { primera = false; primeraCarga = null; escuchaFS = null; reject(e); }
+        else { $('sync-status').textContent = 'Se perdió la conexión con la base de datos'; primeraCarga = null; escuchaFS = null; }
+      });
+  });
+  return primeraCarga;
+}
+
+const cargarDatosHoja = cargarDatos;
+cargarDatos = async function () {
+  if (!hayFirestore()) return cargarDatosHoja();
+  const st = $('sync-status');
+  if (!escuchaFS) st.textContent = 'Cargando...';
+  try {
+    await entrarFirebase();
+    await escuchar();
+    pintarListas();
+    estadoConexion();
+    if (!guardando) subirFallos();
+  } catch (e) {
+    console.error(e);
+    st.textContent = 'Error al cargar';
+    const msg = e?.code === 'permission-denied'
+      ? 'tu correo no tiene acceso a la base de datos de formatos. Pide al administrador que te agregue'
+      : e?.code === 'auth/invalid-credential' || e?.code === 'auth/unauthorized-domain'
+        ? 'Firebase no aceptó el inicio de sesión (' + e.code + ')'
+        : mensajeFS(e);
+    registrarFallo('Cargando', 'ERROR', 0, msg);
+    toast('No se pudo leer la base de datos: ' + msg, 'error');
+  }
+};
+
+// Eliminar todo no existe en la base de datos (nada se borra)
+const mostrarBorrarTodoHoja = mostrarBorrarTodo;
+
+// Al cerrar sesión de la página también se cierra la de Firebase
+const cerrarSesionHoja = cerrarSesion, forzarLogoutHoja = forzarLogout;
+cerrarSesion = function (...a) { salirFirebase(); return cerrarSesionHoja(...a); };
+forzarLogout = function (...a) { salirFirebase(); return forzarLogoutHoja(...a); };
+
+window.addEventListener('online', () => estadoConexion());
+window.addEventListener('offline', () => estadoConexion());
+
+// Letrero fijo cuando la página apunta al proyecto de pruebas
+if (/-pruebas$/.test(window.FIREBASE_FORMATOS?.projectId || '')) {
+  const l = document.createElement('div');
+  l.textContent = 'AMBIENTE DE PRUEBAS · lo que se guarde aquí no es real';
+  l.style.cssText = 'position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:9999;background:#b45309;color:#fff;' +
+    'font:600 12px/1 "Plus Jakarta Sans",sans-serif;padding:6px 14px;border-radius:0 0 8px 8px;pointer-events:none;letter-spacing:.3px';
+  document.body.appendChild(l);
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// TRAER LOS REGISTROS DE LA HOJA (migración, solo administradores)
+// Lee REGISTROS de la hoja configurada y crea en Firestore los que todavía
+// no estén. Cada uno queda marcado migrado = true, con sus fechas y su
+// usuario originales en 'origen', y su versión 1 en el historial.
+// Se puede repetir: los que ya están no se tocan.
+// ════════════════════════════════════════════════════════════════════════
+// Fecha y hora de la hoja (número de serie de Google o texto) → texto
+function textoHoja(v) {
+  if (v === '' || v == null) return '';
+  if (typeof v === 'number' && v > 20000 && v < 80000) {
+    const d = new Date(Date.UTC(1899, 11, 30) + Math.round(v * 86400000));
+    return d.toISOString().slice(0, 19).replace('T', ' ').replace(/ 00:00:00$/, '');
+  }
+  return String(v).trim();
+}
+
+function docMigrado(r) {
+  const f = fmtPorId(String(r.formato || '').trim());
+  if (!f) throw new Error('formato desconocido: ' + r.formato);
+  const fecha = aISO(r.fecha);
+  if (!/^20[2-9]\d-[01]\d-[0-3]\d$/.test(fecha)) throw new Error('fecha inválida: ' + r.fecha);
+  let d = {};
+  if (String(r.datos || '').trim()) { d = JSON.parse(r.datos); delete d._v; }
+  const doc = aDoc(f, d);
+  const revisado = String(r.revisado_por || '').trim();
+  const estado = String(r.estado || '').trim().toUpperCase() === EN_EDICION && !revisado ? EN_EDICION : CERRADO;
+  const out = {
+    formato: f.id, nombre_formato: f.nombre, codigo_formato: String(r.codigo_formato || f.codigo), version_formato: String(f.version ?? ''),
+    fecha, turno: String(r.turno ?? '').trim(), codigo: String(r.codigo ?? '').trim(),
+    presentacion: doc.presentacion ?? '', linea: doc.linea ?? '', maquina: doc.maquina ?? '',
+    responsable: doc.responsable ?? '', cargo_responsable: String(r.cargo_responsable || ''),
+    observaciones: doc.observaciones ?? String(r.observaciones || ''),
+    realizado_por: doc.realizado_por ?? '', cargo_realiza: doc.cargo_realiza ?? '',
+    secciones: doc.secciones, estado, cerrado_por: String(r.cerrado_por || '').trim(),
+    revisado_por: revisado, cargo_revisa: String(r.cargo_revisa || '').trim(),
+    migrado: true,
+    origen: {
+      hoja: SHEET_ID, usuario: String(r.usuario || '').trim(), responsable: String(r.responsable || '').trim(),
+      fecha_registro: textoHoja(r.fecha_registro), fecha_modificacion: textoHoja(r.fecha_modificacion),
+      fecha_revision: textoHoja(r.fecha_revision), fecha_cierre: textoHoja(r.fecha_cierre),
+      estado: String(r.estado || '').trim(),
+    },
+  };
+  if (doc.otros) out.otros = doc.otros;
+  // Comprobación: lo que se va a guardar se vuelve a abrir igual
+  const canon = o => Array.isArray(o) ? o.map(canon) : o && typeof o === 'object'
+    ? Object.keys(o).sort().reduce((a, k) => (a[k] = canon(o[k]), a), {}) : o;
+  if (JSON.stringify(canon(limpiarDatos(d))) !== JSON.stringify(canon(limpiarDatos(deDoc(f, out)))))
+    throw new Error('la conversión no quedó idéntica');
+  return out;
+}
+
+async function migrarDesdeHoja() {
+  if (!hayFirestore() || !isAdmin()) return toast('Solo un administrador puede traer los registros de la hoja.', 'error');
+  if (!hayHoja()) return toast('La página no tiene hoja configurada.', 'error');
+  const st = $('sync-status');
+  st.textContent = 'Leyendo la hoja...';
+  let filas;
+  try {
+    const cab = await leerVarios([`${HOJA_REG}!1:1`]);
+    fijarOrden(HOJA_REG, cab.valueRanges?.[0]?.values?.[0], COLS_REG);
+    const cr = cols(HOJA_REG, COLS_REG);
+    const d = await leerRango(`${HOJA_REG}!A2:${colLetra(cr.length - 1)}`);
+    filas = (d.values || []).map(f => rowToObj(f, cr)).filter(r => String(r.id_registro ?? '').trim());
+  } catch (e) { estadoConexion(); return toast('No se pudo leer la hoja: ' + e.message, 'error'); }
+  const pendientes = [], malos = [];
+  filas.forEach(r => {
+    const id = String(r.id_registro).trim();
+    try { pendientes.push({ id, doc: docMigrado(r) }); } catch (e) { malos.push(`${id}: ${e.message}`); }
+  });
+  if (!confirm(`La hoja tiene ${filas.length} registros.\n\nSe traerán a la base de datos los que todavía no estén (los que ya están no se tocan).` +
+               (malos.length ? `\n\n${malos.length} no se pueden traer y se listarán al final.` : '') + '\n\n¿Continuar?')) { estadoConexion(); return; }
+  const yo = String(userInfo?.email || '').toLowerCase();
+  const { db, F } = fb;
+  let hechos = 0, yaEstaban = 0, i = 0;
+  const errores = [...malos];
+  const uno = async ({ id, doc }) => {
+    const ref = F.doc(db, COL_FS, id);
+    const s = await F.getDoc(ref);
+    if (s.exists()) { yaEstaban++; return; }
+    const ahora = F.serverTimestamp();
+    const lote = F.writeBatch(db);
+    lote.set(ref, { ...doc, version: 1, anulado: false, creado_por: yo, creado_en: ahora, editado_por: yo, editado_en: ahora });
+    lote.set(F.doc(db, COL_FS, id, 'historial', '1'), { quien: yo, cuando: ahora, accion: 'migrar desde la hoja', datos: doc });
+    await lote.commit();
+    hechos++;
+  };
+  // De a 4 a la vez: cada registro va en su propio lote (las reglas revisan uno por uno)
+  const trabajador = async () => {
+    while (i < pendientes.length) {
+      const p = pendientes[i++];
+      try { await uno(p); } catch (e) { errores.push(`${p.id}: ${mensajeFS(e)}`); }
+      st.textContent = `Trayendo de la hoja... ${hechos + yaEstaban + errores.length - malos.length} de ${pendientes.length}`;
+    }
+  };
+  await Promise.all([trabajador(), trabajador(), trabajador(), trabajador()]);
+  estadoConexion();
+  window.__mig = { hechos, yaEstaban, errores }; console.log('Migración:', { hechos, yaEstaban, errores });
+  alert(`Listo.\n\nTraídos: ${hechos}\nYa estaban: ${yaEstaban}\nNo se pudieron traer: ${errores.length}` +
+        (errores.length ? '\n\n' + errores.slice(0, 15).join('\n') + (errores.length > 15 ? `\n… y ${errores.length - 15} más (ver consola)` : '') : ''));
+}
+
+// En Firestore, en el lugar de "Eliminar todo" va "Traer de la hoja" (solo administradores)
+mostrarBorrarTodo = function () {
+  if (!hayFirestore()) return mostrarBorrarTodoHoja();
+  const b = $('btn-borrar-todo');
+  if (!b) return;
+  b.style.display = 'none';
+  let m = $('btn-migrar');
+  if (!m) {
+    m = document.createElement('button');
+    m.id = 'btn-migrar'; m.className = 'btn btn-sm'; m.textContent = 'Traer de la hoja';
+    m.title = 'Solo administradores: crea en la base de datos los registros de la hoja que todavía no estén';
+    m.onclick = migrarDesdeHoja;
+    b.after(m);
+  }
+  const enHistorial = $('view-historial')?.classList.contains('active');
+  m.style.display = enHistorial && isAdmin() ? '' : 'none';
+};
+
+// Los fallos de conexión van a la base de datos (colección fallos_conexion),
+// no a la hoja: cada uno es un documento con quién, cuándo y qué pasó
+const subirFallosHoja = subirFallos;
+subirFallos = async function () {
+  if (!hayFirestore()) return subirFallosHoja();
+  if (subiendoFallos || !fb?.auth?.currentUser) return;
+  const lista = leerFallos();
+  if (!lista.length) return;
+  subiendoFallos = true;
+  try {
+    const { db, F } = fb;
+    const yo = String(fb.auth.currentUser.email || '').toLowerCase();
+    const lote = F.writeBatch(db);
+    lista.slice(0, 200).forEach(x => lote.set(F.doc(F.collection(db, 'fallos_conexion')),
+      { ...x, usuario: yo, recibido: F.serverTimestamp() }));
+    // Sin internet queda en la cola de Firestore del equipo y se envía sola: ya no se repite
+    lote.commit().catch(e => console.warn('Fallos de conexión rechazados:', e.message));
+    localStorage.setItem(CLAVE_FALLOS, JSON.stringify(leerFallos().slice(lista.length)));
+  } catch (e) { console.warn('No se pudo subir el registro de fallos:', e.message); }
+  finally { subiendoFallos = false; }
+};
+
+</script>
 <script>
 // ════════════════════════════════════════════════════════════════════════
 // APLICACIÓN INSTALABLE (tablet)
