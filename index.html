@@ -5650,6 +5650,20 @@ obtenerDatos = async function (reg) {
   return { _v: 1, ...deDoc(f, x) };
 };
 
+// ── Descargas por fecha de registro y por vencimiento ───────────────────
+// Los datos de cada planilla salen de la base de datos (igual que al abrirla),
+// no de la hoja de Google: los formatos guardados en Firestore no están en la hoja
+const datosDeRegistrosHoja = datosDeRegistros;
+datosDeRegistros = async function (regs) {
+  if (!hayFirestore()) return datosDeRegistrosHoja(regs);
+  const out = new Map();
+  for (const r of regs) {
+    try { out.set(r.id_registro, await obtenerDatos(r)); }
+    catch (e) { console.warn('Descarga: sin datos de', r.id_registro, e); }
+  }
+  return out;
+};
+
 // ── Carga en vivo ────────────────────────────────────────────────────────
 // La lista se mantiene al día sola: cuando alguien guarda en otro equipo,
 // aparece aquí sin pulsar Actualizar.
